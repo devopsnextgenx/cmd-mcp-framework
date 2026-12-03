@@ -32,16 +32,6 @@ namespace fastmcp
         logDiag(area, message);
     }
 
-    static void logRequestContextLocal(const std::string& area,
-                                    const mcp::jsonrpc::RequestContext& rc,
-                                    const std::string& method)
-    {
-        extern void logRequestContext(const std::string&,
-                                    const mcp::jsonrpc::RequestContext&,
-                                    const std::string&);
-        logRequestContext(area, rc, method);
-    }
-
     // ── mcp-apps connectivity ─────────────────────────────────────────────────
     static constexpr const char* kMcpAppsHost = "localhost";
     static constexpr int         kMcpAppsPort = 6543;
@@ -82,28 +72,6 @@ namespace fastmcp
         std::string v = r->get_header_value("Content-Type");
         const auto sep = v.find(';');
         return (sep != std::string::npos) ? v.substr(0, sep) : (v.empty() ? fb : v);
-    }
-
-    // ── JSON bridge helpers ───────────────────────────────────────────────────
-    // (local copies; main.cpp has identical ones — keep in sync or move to a shared header)
-    using McpJson = mcp::jsonrpc::JsonValue;
-
-    static McpJson toMcpJson(const json& value)
-    {
-        return McpJson::parse(value.dump());
-    }
-
-    static json fromMcpJson(const McpJson& value)
-    {
-        return json::parse(value.to_string());
-    }
-
-    static McpJson makeTextContent(const std::string& text)
-    {
-        McpJson block = McpJson::object();
-        block["type"] = "text";
-        block["text"] = text;
-        return block;
     }
 
     // ==========================================================================
@@ -195,7 +163,7 @@ namespace fastmcp
     // ==========================================================================
 
     bool registerTool(const cmdsdk::CommandRegistry& /*registry*/,
-                    mcp::server::Server& server,
+                    cppmcp::Server& server,
                     const std::string& tool_name,
                     const std::string& title,
                     const std::string& description,
@@ -204,40 +172,31 @@ namespace fastmcp
                     const std::function<json(const json&)>& handler)
     {
         const bool mcp_debug = gMcpDebug.load();
-        const mcp::server::ToolDefinition toolDef{
-            .name        = tool_name,
-            .title       = title,
-            .description = description,
-            .inputSchema = toMcpJson(input_schema),
-        };
-
-        if (mcp_debug)
-            logDiagLocal("MCP-REGISTER",
-                "Registering tool " + tool_name + " (command=" + original_cmd_name + ")");
-
-        auto toolHandler = [handler, tool_name, original_cmd_name](
-            const mcp::server::ToolCallContext& context) -> mcp::server::CallToolResult
+        cppmcp::ToolDefinition tool_definition;
+        tool_definition.name = tool_name;
+        tool_definition.title = title;
+        tool_definition.description = description;
+        tool_definition.input_schema = input_schema;
+        tool_definition.handler = [handler, tool_name, original_cmd_name](
+            const json& args, const json&) -> cppmcp::ToolHandlerResult
         {
             try
             {
                 if (gMcpDebug.load())
-                    logRequestContextLocal("MCP-TOOL-CALL", context.requestContext,
+                    logDiagLocal("MCP-TOOL-CALL",
                         "tool=" + tool_name + " command=" + original_cmd_name);
 
-                const json args = fromMcpJson(context.arguments);
-                const json raw  = handler(args);
-
-                json structured = raw.is_object() ? raw : json{ {"result", raw} };
+                const json raw = handler(args);
+                json structured = raw.is_object() ? raw : json{{"result", raw}};
                 if (args.contains("subType") && args["subType"].is_string())
                     structured["subTypeExecuted"] = args["subType"].get<std::string>();
 
                 std::cout << "[tools/call] " << original_cmd_name << " -> " << raw.dump() << '\n';
 
-                mcp::server::CallToolResult result;
-                result.structuredContent = toMcpJson(structured);
-                result.content           = McpJson::array();
-                result.content.push_back(makeTextContent(raw.dump()));
-                result.isError           = false;
+                cppmcp::ToolResult result = cppmcp::ToolResult::structured(structured, false);
+                result.payload["content"] = json::array({
+                    {{"type", "text"}, {"text", raw.dump()}}
+                });
                 return result;
             }
             catch (const std::exception& e)
@@ -249,7 +208,11 @@ namespace fastmcp
             }
         };
 
-        server.registerTool(toolDef, toolHandler);
+        if (mcp_debug)
+            logDiagLocal("MCP-REGISTER",
+                "Registering tool " + tool_name + " (command=" + original_cmd_name + ")");
+
+        server.add_tool(std::move(tool_definition));
         return true;
     }
 
@@ -258,7 +221,7 @@ namespace fastmcp
     // ==========================================================================
 
     bool registerCmdAsTool(const cmdsdk::CommandRegistry& registry,
-                        mcp::server::Server& server,
+                        cppmcp::Server& server,
                         const cmdsdk::CommandMetadata& cmd_meta,
                         const std::function<json(const json&)>& handler,
                         ToolRegistrationState& registration_state)
@@ -297,46 +260,37 @@ namespace fastmcp
     // UI-backed tool registration
     // ==========================================================================
 
-    bool registerToolWithUI(mcp::server::Server& server,
+    bool registerToolWithUI(cppmcp::Server& server,
                             const std::string& toolName,
                             const std::string& title,
                             const std::string& description,
                             const std::string& resource_uri,
                             const json& input_schema,
-                            const std::function<mcp::server::CallToolResult(const json&)>& handler)
+                            const std::function<cppmcp::ToolResult(const json&)>& handler)
     {
         const bool mcp_debug = gMcpDebug.load();
 
-        mcp::server::ToolDefinition toolDef;
-        toolDef.name        = toolName;
-        toolDef.title       = title;
-        toolDef.description = description;
-        toolDef.inputSchema = toMcpJson(input_schema);
-        toolDef.annotations = mcp::jsonrpc::JsonValue::object({ {"readOnlyHint", true} });
-        toolDef.execution   = mcp::jsonrpc::JsonValue::object({ {"taskSupport", "forbidden"} });
-        toolDef.metadata    = mcp::jsonrpc::JsonValue::object({
-            { "ui", mcp::jsonrpc::JsonValue::object({ {"resourceUri", resource_uri} }) },
-            { "ui/resourceUri", resource_uri }
+        cppmcp::ToolDefinition tool_definition;
+        tool_definition.name = toolName;
+        tool_definition.title = title;
+        tool_definition.description = description;
+        tool_definition.input_schema = input_schema;
+        tool_definition.annotations.read_only_hint = true;
+        tool_definition.meta = json::object({
+            {"ui", {{"resourceUri", resource_uri}}},
+            {"ui/resourceUri", resource_uri}
         });
-
-        if (mcp_debug)
-            logDiagLocal("MCP-REGISTER",
-                "Registering app tool " + toolName + " with UI resource " + resource_uri);
-
-        auto toolHandler = [handler, toolName, resource_uri](
-            const mcp::server::ToolCallContext& context) -> mcp::server::CallToolResult
+        tool_definition.handler = [handler, toolName](
+            const json& args, const json&) -> cppmcp::ToolHandlerResult
         {
             try
             {
                 if (gMcpDebug.load())
-                    logRequestContextLocal("MCP-TOOL-CALL", context.requestContext,
-                        "tool=" + toolName);
+                    logDiagLocal("MCP-TOOL-CALL", "tool=" + toolName);
 
-                const mcp::server::CallToolResult result = handler(fromMcpJson(context.arguments));
-
+                const cppmcp::ToolResult result = handler(args);
                 if (gMcpDebug.load())
                     logDiagLocal("MCP-TOOL-SUCCESS", toolName + " executed successfully");
-
                 return result;
             }
             catch (const std::exception& e)
@@ -347,7 +301,11 @@ namespace fastmcp
             }
         };
 
-        server.registerTool(std::move(toolDef), toolHandler);
+        if (mcp_debug)
+            logDiagLocal("MCP-REGISTER",
+                "Registering app tool " + toolName + " with UI resource " + resource_uri);
+
+        server.add_tool(std::move(tool_definition));
 
         if (mcp_debug)
             logDiagLocal("MCP-REGISTER",
@@ -357,7 +315,7 @@ namespace fastmcp
     }
 
     bool registerAppToolWithUI(const cmdsdk::CommandRegistry& /*registry*/,
-                            mcp::server::Server& server,
+                            cppmcp::Server& server,
                             const cmdsdk::CommandMetadata& cmd_meta,
                             ToolRegistrationState& registration_state)
     {
@@ -396,9 +354,8 @@ namespace fastmcp
 
         auto ui_handler = [resolved_resource_uri, command_tool_name, original_cmd_name,
                         subtype_names, subtype_labels](const json& args)
-            -> mcp::server::CallToolResult
+            -> cppmcp::ToolResult
         {
-            mcp::server::CallToolResult result;
             json response = {
                 {"status",       "success"},
                 {"availability", original_cmd_name + " form available"},
@@ -412,11 +369,7 @@ namespace fastmcp
             if (!args.is_null() && !args.empty())
                 response["args"] = args;
 
-            result.structuredContent = toMcpJson(response);
-            result.content           = McpJson::array();
-            result.content.push_back(makeTextContent(response.dump()));
-            result.isError           = false;
-            return result;
+            return cppmcp::ToolResult::structured(response, true);
         };
 
         return registerToolWithUI(server, tool_name, title, description,

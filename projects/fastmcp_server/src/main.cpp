@@ -1,43 +1,41 @@
 ﻿// ---------------------------------------------------------------------------
 // fastmcp_server/src/main.cpp
 //
-// MCP protocol layer  → cpp-mcp-sdk (itcv-GmbH/cpp-mcp-sdk, C++17)
-//   Key APIs:
-//     • mcp::server::Server::create(configuration)
-//     • server->registerTool(definition, handler)
-//     • server->registerResource(definition, handler)
-//     • mcp::server::StreamableHttpServerRunner for /mcp transport
+// MCP protocol layer  → cppmcp (devopsnextgenx/nextgenx-mcp-sdk, C++20)
+//   Server, tool/resource registration, and Streamable HTTP transport use cppmcp.
 //
 // Auxiliary REST layer and plugin registration are in their own TUs:
 //   RestImplementation.cpp  — httplib routes, Swagger, CORS, homepage
 //   PluginRegistration.cpp  — plugin discovery, tool/resource registration
 //
 // Port layout:
-//   MCP  → port N   (e.g. 5432) — cpp-mcp-sdk streamable HTTP runner
+//   MCP  → port N   (e.g. 5432) — cppmcp Streamable HTTP transport
 //   REST → port N+1 (e.g. 5433) — httplib on a detached thread
 // ---------------------------------------------------------------------------
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cctype>
 #include <csignal>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
 
-// ── cpp-mcp-sdk ───────────────────────────────────────────────────────────
-#include <mcp/lifecycle/session/implementation.hpp>
-#include <mcp/lifecycle/session/resources_capability.hpp>
-#include <mcp/lifecycle/session/server_capabilities.hpp>
-#include <mcp/lifecycle/session/tools_capability.hpp>
-#include <mcp/server/all.hpp>
+// ── cppmcp SDK ────────────────────────────────────────────────────────────
+#include <cppmcp/server.hpp>
+#include <cppmcp/server/features.hpp>
+#include <cppmcp/transport/http.hpp>
 
 // ── Auxiliary HTTP ────────────────────────────────────────────────────────
 #include <httplib.h>
@@ -65,7 +63,6 @@ namespace
 
 using json        = nlohmann::json;
 using StringUtils = fastmcp::FastMcpStringUtils;
-using McpJson     = mcp::jsonrpc::JsonValue;
 
 constexpr int kDefaultServerPort = CMDSDK_SERVER_PORT;
 
@@ -103,17 +100,6 @@ bool envFlagEnabled(const char* name, bool default_value = false)
 }
 
 void handleSignal(int) { gStopRequested.store(true); }
-
-McpJson toMcpJson(const json& value) { return McpJson::parse(value.dump()); }
-json fromMcpJson(const McpJson& value) { return json::parse(value.to_string()); }
-
-McpJson makeTextContent(const std::string& text)
-{
-    McpJson block = McpJson::object();
-    block["type"] = "text";
-    block["text"] = text;
-    return block;
-}
 
 // ── Argument parsing ──────────────────────────────────────────────────────
 
@@ -181,7 +167,7 @@ bool addRuntimeResource(std::vector<RuntimeResource>& resources,
 
 // ── MCP server factory ─────────────────────────────────────────────────────
 
-std::shared_ptr<mcp::server::Server>
+std::unique_ptr<cppmcp::Server>
 createConfiguredMcpServer(const cmdsdk::CommandRegistry& registry,
                           const std::vector<RuntimeResource>& resources)
 {
@@ -191,38 +177,12 @@ createConfiguredMcpServer(const cmdsdk::CommandRegistry& registry,
     if (mcp_debug)
         fastmcp::logDiag("MCP-CONNECT",
             "Creating MCP server instance #" + std::to_string(server_instance_id) +
-            " (new initialize attempt/session)");
+            " (server startup)");
 
     try
     {
-        const mcp::ErrorReporter sdk_error_reporter =
-            [mcp_debug](const mcp::ErrorEvent& event)
-        {
-            if (!mcp_debug) return;
-            fastmcp::logDiag("MCP-SDK-ERROR",
-                std::string(event.component()) + ": " + std::string(event.message()));
-        };
-
-        mcp::lifecycle::session::ToolsCapability tools_capability;
-        tools_capability.listChanged = true;
-
-        mcp::lifecycle::session::ResourcesCapability resources_capability;
-        resources_capability.listChanged = true;
-
-        mcp::server::ServerConfiguration server_config;
-        server_config.sessionOptions.errorReporter = sdk_error_reporter;
-        server_config.capabilities = mcp::lifecycle::session::ServerCapabilities(
-            std::nullopt, std::nullopt, std::nullopt,
-            resources_capability, tools_capability,
-            std::nullopt, std::nullopt);
-        server_config.serverInfo    = mcp::lifecycle::session::Implementation(
-            "cmd-mcp-server", "0.3.0");
-        server_config.instructions  =
-            "Use tools for command execution and resources for plugin/app metadata. "
-            "UI-enabled commands can expose app tools via CommandMetadata.is_app_tool "
-            "and resource_uri.";
-
-        auto mcp_server = mcp::server::Server::create(std::move(server_config));
+        auto mcp_server = std::make_unique<cppmcp::Server>(
+            cppmcp::ServerInfo{"cmd-mcp-server", "cmd-mcp-server", "0.3.0"});
 
         // ── Register tools ─────────────────────────────────────────────────
         fastmcp::ToolRegistrationState registration_state;
@@ -256,29 +216,25 @@ createConfiguredMcpServer(const cmdsdk::CommandRegistry& registry,
         // ── Register resources ─────────────────────────────────────────────
         for (const auto& resource : resources)
         {
-            mcp::server::ResourceDefinition definition;
+            cppmcp::examples::ResourceDefinition definition;
             definition.uri         = resource.uri;
             definition.name        = resource.name;
             definition.description = resource.description;
-            definition.mimeType    = resource.mime_type;
+            definition.mime_type   = resource.mime_type;
+            definition.read        = [resource, mcp_debug]()
+            {
+                if (mcp_debug)
+                    fastmcp::logDiag("MCP-RESOURCE-READ", "uri=" + resource.uri);
+                cppmcp::examples::ResourceContent content;
+                content.text = resource.body_provider();
+                content.mime_type = resource.mime_type + ";profile=mcp-app";
+                return content;
+            };
 
             if (mcp_debug)
                 fastmcp::logDiag("MCP-REGISTER", "Registering resource " + resource.uri);
 
-            mcp_server->registerResource(
-                std::move(definition),
-                [resource, mcp_debug](const mcp::server::ResourceReadContext& ctx)
-                    -> std::vector<mcp::server::ResourceContent>
-                {
-                    if (mcp_debug)
-                        fastmcp::logRequestContext("MCP-RESOURCE-READ", ctx.requestContext,
-                            "uri=" + resource.uri);
-                    std::string content = resource.body_provider();
-                    auto item = mcp::server::ResourceContent::text(
-                        resource.uri, content,
-                        resource.mime_type + ";profile=mcp-app");
-                    return { item };
-                });
+            mcp_server->features().add_resource(std::move(definition));
         }
 
         return mcp_server;
@@ -302,7 +258,6 @@ int main(int argc, char** argv)
     ServerConfig config = parseArguments(argc, argv);
     gMcpDebug.store(envFlagEnabled("FASTMCP_MCP_DEBUG", false));
     const bool mcp_debug          = gMcpDebug.load();
-    const bool require_session_id = envFlagEnabled("FASTMCP_REQUIRE_SESSION_ID", true);
 
     if (config.plugin_paths.empty())
         config.plugin_paths = fastmcp::getAllPluginsInLib(argv[0]);
@@ -383,11 +338,11 @@ int main(int argc, char** argv)
 
     // ── Banner ─────────────────────────────────────────────────────────────
     std::cout << "\n========================================\n"
-              << "FastMCP Server  (cpp-mcp-sdk by itcv-GmbH)\n"
+              << "FastMCP Server  (cppmcp by NextGenX)\n"
               << "========================================\n"
               << "Protocol mode : "
               << StringUtils::protocolModeToString(config.protocol_mode) << "\n\n"
-              << "MCP  (cpp-mcp-sdk)  → http://0.0.0.0:" << config.port << "/mcp\n"
+              << "MCP  (cppmcp)       → http://0.0.0.0:" << config.port << "/mcp\n"
               << "REST (httplib)  → http://0.0.0.0:" << rest_port << "/\n\n"
               << "REST routes:\n"
               << "  GET  /              — Homepage\n"
@@ -404,47 +359,22 @@ int main(int argc, char** argv)
     std::signal(SIGINT,  handleSignal);
     std::signal(SIGTERM, handleSignal);
 
-    std::unique_ptr<mcp::server::StreamableHttpServerRunner> mcp_runner;
+    std::unique_ptr<cppmcp::Server> mcp_server;
+    std::unique_ptr<cppmcp::transport::HttpServerHandle> mcp_runner;
     if (config.protocol_mode != ProtocolMode::REST_ONLY)
     {
-        const mcp::server::ServerFactory server_factory =
-            [&registry, &resources]()
-        {
-            return createConfiguredMcpServer(registry, resources);
-        };
+        mcp_server = createConfiguredMcpServer(registry, resources);
 
-        mcp::server::StreamableHttpServerRunnerOptions mcp_options;
-        mcp_options.transportOptions.http.errorReporter =
-            [mcp_debug](const mcp::ErrorEvent& event)
-        {
-            if (!mcp_debug) return;
-            fastmcp::logDiag("MCP-HTTP-ERROR",
-                std::string(event.component()) + ": " + std::string(event.message()));
-        };
-        mcp_options.transportOptions.http.endpoint.bindAddress       = "0.0.0.0";
-        mcp_options.transportOptions.http.endpoint.bindLocalhostOnly = false;
-        mcp_options.transportOptions.http.endpoint.port =
-            static_cast<std::uint16_t>(config.port);
-        mcp_options.transportOptions.http.endpoint.path              = "/mcp";
-        mcp_options.transportOptions.http.requireSessionId           = require_session_id;
+        cppmcp::transport::HttpOptions mcp_options;
+        mcp_options.bind_address = "0.0.0.0";
+        mcp_options.port = static_cast<std::uint16_t>(config.port);
+        mcp_options.handler.path = "/mcp";
+        mcp_options.mode = cppmcp::transport::HttpMode::dual;
+        mcp_options.handler.mode = mcp_options.mode;
+        mcp_options.allow_non_loopback = true;
+        mcp_options.allow_insecure_remote = true;
 
-        if (mcp_debug)
-        {
-            if (require_session_id)
-                fastmcp::logDiag("MCP-CONNECT",
-                    "Streamable HTTP policy requireSessionId=true (strict multi-session mode). "
-                    "Clients must NOT send MCP-Session-Id on initialize; "
-                    "server mints MCP-Session-Id on successful initialize response.");
-            else
-                fastmcp::logDiag("MCP-CONNECT",
-                    "Streamable HTTP policy requireSessionId=false (compat mode). "
-                    "All HTTP clients share one MCP session; this improves compatibility "
-                    "with proxies that do not replay MCP-Session-Id consistently.");
-        }
-
-        mcp_runner = std::make_unique<mcp::server::StreamableHttpServerRunner>(
-            server_factory, mcp_options);
-        mcp_runner->start();
+        mcp_runner = mcp_server->start_http(mcp_options);
         std::cout << "MCP  server listening on http://0.0.0.0:" << config.port << "\n";
     }
 

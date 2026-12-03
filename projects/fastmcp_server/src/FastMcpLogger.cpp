@@ -16,14 +16,4 @@ void logDiag(const std::string& area, const std::string& message)
               << area << "] " << message << '\n';
 }
 
-void logRequestContext(const std::string& area,
-                       const mcp::jsonrpc::RequestContext& request_context,
-                       const std::string& method_or_target)
-{
-    logDiag(area,
-        method_or_target +
-        " session=" + FastMcpStringUtils::safeSessionId(request_context.sessionId) +
-        " protocol=" + request_context.protocolVersion);
-}
-
 } // namespace fastmcp

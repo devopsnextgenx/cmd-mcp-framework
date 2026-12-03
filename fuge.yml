@@ -23,7 +23,6 @@ mcp-server:
     - rest=5433:5433
   env:
     FASTMCP_MCP_DEBUG: true
-    FASTMCP_REQUIRE_SESSION_ID: true
   dependencies:
     - mcp-ui-server
     

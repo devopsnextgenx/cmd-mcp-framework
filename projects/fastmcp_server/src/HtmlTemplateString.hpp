@@ -25,7 +25,7 @@ namespace fastmcp::html_templates
 <body>
 <div class="container">
 <h1 class="mb-1">🔌 FastMCP <span>Command Server</span></h1>
-    <p class="text-secondary mb-4">Powered by <strong>cpp-mcp-sdk</strong> (itcv-GmbH) · MCP 2025-11-25 · C++17</p>
+    <p class="text-secondary mb-4">Powered by <strong>cppmcp</strong> (NextGenX) · C++20</p>
 
 <div class="row g-3 mb-4">
     <div class="col-md-6">
@@ -67,7 +67,7 @@ namespace fastmcp::html_templates
         &nbsp;·&nbsp; REST port <strong>)HTML";
 
     constexpr std::string_view default_html_page_tail = R"HTML(</strong>
-        &nbsp;·&nbsp; cpp-mcp-sdk library (itcv-GmbH)</p>
+        &nbsp;·&nbsp; cppmcp SDK (NextGenX)</p>
 </div>
 </body>
 </html>)HTML";

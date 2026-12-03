@@ -1,7 +1,7 @@
 # ---------------------------------------------------------------------------
 # fastmcp_server — CMakeLists.txt
 #
-# MCP layer     → cpp-mcp-sdk  (itcv-GmbH/cpp-mcp-sdk, C++17)
+# MCP layer     → cppmcp       (devopsnextgenx/nextgenx-mcp-sdk, C++20)
 # REST layer    → cpp-httplib  (already fetched at root level)
 # ---------------------------------------------------------------------------
 
@@ -15,35 +15,37 @@ include(FetchContent)
 option(FORCE_RECOMPILE "Force re-download and recompile of all FetchContent dependencies" OFF)
 
 if(FORCE_RECOMPILE)
-  message(STATUS "FORCE_RECOMPILE=ON — wiping FetchContent stamps for mcp_sdk")
+  message(STATUS "FORCE_RECOMPILE=ON — wiping FetchContent stamps for cppmcp")
   file(REMOVE_RECURSE
-    "${CMAKE_BINARY_DIR}/_deps/mcp_sdk-subbuild"
-    "${CMAKE_BINARY_DIR}/_deps/mcp_sdk-src"
-    "${CMAKE_BINARY_DIR}/_deps/mcp_sdk-build"
+    "${CMAKE_BINARY_DIR}/_deps/cppmcp-subbuild"
+    "${CMAKE_BINARY_DIR}/_deps/cppmcp-src"
+    "${CMAKE_BINARY_DIR}/_deps/cppmcp-build"
   )
 endif()
 
 set(FETCHCONTENT_UPDATES_DISCONNECTED ON)
 
 # ---------------------------------------------------------------------------
-# cpp-mcp-sdk — cached by shallow clone; recompiles only if GIT_TAG changes
+# cppmcp — cached by shallow clone; recompiles only if GIT_TAG changes
 # ---------------------------------------------------------------------------
 FetchContent_Declare(
-  mcp_sdk
-  GIT_REPOSITORY https://github.com/itcv-GmbH/cpp-mcp-sdk.git
+  cppmcp
+  GIT_REPOSITORY https://github.com/devopsnextgenx/nextgenx-mcp-sdk.git
   GIT_TAG        main
   GIT_SHALLOW    TRUE
   GIT_PROGRESS   FALSE
 )
 
-# Disable optional SDK components to minimize compile work
-set(MCP_SDK_BUILD_TESTS    OFF CACHE BOOL "" FORCE)
-set(MCP_SDK_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-set(MCP_SDK_ENABLE_TLS     OFF CACHE BOOL "" FORCE)
-set(MCP_SDK_ENABLE_AUTH    OFF CACHE BOOL "" FORCE)
+# Disable optional SDK components to minimize compile work.
+set(CPPMCP_BUILD_SHARED    OFF CACHE BOOL "" FORCE)
+set(CPPMCP_BUILD_STATIC    ON  CACHE BOOL "" FORCE)
+set(CPPMCP_BUILD_TESTS     OFF CACHE BOOL "" FORCE)
+set(CPPMCP_BUILD_EXAMPLES  OFF CACHE BOOL "" FORCE)
+set(CPPMCP_BUILD_FUZZERS   OFF CACHE BOOL "" FORCE)
+set(CPPMCP_WITH_TLS        OFF CACHE BOOL "" FORCE)
 set(BUILD_TESTING           OFF CACHE BOOL "" FORCE)
 
-FetchContent_MakeAvailable(mcp_sdk)
+FetchContent_MakeAvailable(cppmcp)
 
 # ---------------------------------------------------------------------------
 # fastmcp_server executable
@@ -75,7 +77,8 @@ target_compile_features(fastmcp_server PRIVATE cxx_std_17)
 target_link_libraries(fastmcp_server
   PRIVATE
     cmd_sdk
-    mcp::sdk
+    cppmcp::server
+    cppmcp::transport_http
     nlohmann_json::nlohmann_json
 )
 

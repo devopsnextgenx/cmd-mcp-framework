@@ -13,7 +13,7 @@
 #include <vector>
 
 #include <nlohmann/json.hpp>
-#include <mcp/server/all.hpp>
+#include <cppmcp/server.hpp>
 
 #include "cmdsdk/CommandRegistry.hpp"
 #include "cmdsdk/OpenApiAggregator.hpp"
@@ -41,7 +41,7 @@ namespace fastmcp
 
     // ── Low-level tool registration ───────────────────────────────────────────
     bool registerTool(const cmdsdk::CommandRegistry& registry,
-                    mcp::server::Server& server,
+                    cppmcp::Server& server,
                     const std::string& tool_name,
                     const std::string& title,
                     const std::string& description,
@@ -51,22 +51,22 @@ namespace fastmcp
 
     // ── Command → plain tool ──────────────────────────────────────────────────
     bool registerCmdAsTool(const cmdsdk::CommandRegistry& registry,
-                        mcp::server::Server& server,
+                        cppmcp::Server& server,
                         const cmdsdk::CommandMetadata& cmd_meta,
                         const std::function<json(const json&)>& handler,
                         ToolRegistrationState& registration_state);
 
     // ── Command → UI-backed app tool ──────────────────────────────────────────
-    bool registerToolWithUI(mcp::server::Server& server,
+    bool registerToolWithUI(cppmcp::Server& server,
                             const std::string& toolName,
                             const std::string& title,
                             const std::string& description,
                             const std::string& resource_uri,
                             const json& input_schema,
-                            const std::function<mcp::server::CallToolResult(const json&)>& handler);
+                            const std::function<cppmcp::ToolResult(const json&)>& handler);
 
     bool registerAppToolWithUI(const cmdsdk::CommandRegistry& registry,
-                            mcp::server::Server& server,
+                            cppmcp::Server& server,
                             const cmdsdk::CommandMetadata& cmd_meta,
                             ToolRegistrationState& registration_state);
 
