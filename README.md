@@ -230,6 +230,42 @@ Expected result includes:
 - `content[0].text` with JSON result from the command
 - `result.value: 42.0`
 
+## Built-in MCP feature samples
+
+The server registers protocol examples alongside plugin tools:
+
+- **Prompts and completion:** `sample_greeting` is listed by `prompts/list`;
+  complete its `name` argument with `completion/complete`, then fetch it with
+  `prompts/get`.
+- **Tasks:** call `sample_long_task` with a `task` object to request asynchronous
+  execution, then use `tasks/get`, `tasks/result`, or `tasks/cancel`.
+- **Elicitation:** `sample_confirm_action` requests a non-sensitive yes/no
+  confirmation. A client must support elicitation and continue the returned
+  input request.
+- **Sampling and roots:** `sample_client_sampling` and `sample_client_roots`
+  demonstrate the SDK compatibility APIs. The client must provide the relevant
+  capability; these APIs are deprecated by protocol version 2026-07-28.
+- **Resource subscriptions:** subscribe to `demo://status`, then call
+  `sample_update_status` to update it and receive a resource-updated
+  notification.
+
+For example, fetch the greeting prompt:
+
+```bash
+curl -s -X POST http://127.0.0.1:5432/mcp \
+  -H "Content-Type: application/json" \
+  -d '{
+    "jsonrpc":"2.0",
+    "id":3,
+    "method":"prompts/get",
+    "params":{"name":"sample_greeting","arguments":{"name":"Ada"}}
+  }'
+```
+
+To try subscriptions, send `resources/subscribe` for `demo://status`, then call
+`sample_update_status`. The connected client receives a
+`notifications/resources/updated` notification.
+
 ## Extending the project
 
 ### A) Add a new plugin project

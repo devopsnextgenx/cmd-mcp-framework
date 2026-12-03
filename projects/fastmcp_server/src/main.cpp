@@ -45,6 +45,7 @@
 #include <nlohmann/json.hpp>
 
 #include "FastMcpStringUtils.hpp"
+#include "McpFeatureSamples.hpp"
 #include "PluginLoader.hpp"
 #include "PluginRegistration.hpp"
 #include "FastMcpLogger.hpp"
@@ -288,6 +289,8 @@ createConfiguredMcpServer(const cmdsdk::CommandRegistry& registry,
 
             mcp_server->features().add_resource(std::move(definition));
         }
+
+        fastmcp::registerMcpFeatureSamples(*mcp_server);
 
         return mcp_server;
     }
