@@ -13,6 +13,8 @@
 #   ./build.sh inspector    # Build + start MCP server + MCP Inspector (web UI)
 #   ./build.sh clean        # Remove build directory
 #   ./build.sh help         # Show this help
+#   ./build.sh start --transport=stdio
+#   ./build.sh start --transport=http --protocol=mcp
 #
 # Environment variables:
 #   VCPKG_ROOT          vcpkg installation path (auto-detected or /usr/local/vcpkg)
@@ -24,6 +26,8 @@
 #   CLEAN_BUILD         Wipe build dir before building (0 or 1)
 #   FORCE_RECOMPILE     Wipe FetchContent stamps and rebuild (0 or 1)
 #   SERVER_PORT         MCP server port (default: 5432)
+#   SERVER_TRANSPORT    Server transport: http or stdio (default: http)
+#   SERVER_PROTOCOL     HTTP protocol set: mcp, rest, or all (default: all)
 # ============================================================================
 
 set -eu
@@ -72,6 +76,10 @@ VCPKG_UPDATE="${VCPKG_UPDATE:-0}"
 CLEAN_BUILD="${CLEAN_BUILD:-0}"
 FORCE_RECOMPILE="${FORCE_RECOMPILE:-0}"
 SERVER_PORT="${SERVER_PORT:-5432}"
+SERVER_TRANSPORT="${SERVER_TRANSPORT:-http}"
+SERVER_PROTOCOL="${SERVER_PROTOCOL:-all}"
+DASHBOARD_UI_PORT=6543
+DASHBOARD_UI_DIR="mcp-apps/dashboard-ui"
 
 # ─── Dependency helpers ─────────────────────────────────────────────────────
 
@@ -200,6 +208,135 @@ mcp_server_path() {
     echo "$BUILD_DIR/bin/fastmcp_server"
 }
 
+# ─── Dashboard UI server ────────────────────────────────────────────────────
+
+DASHBOARD_UI_PID_FILE="$BUILD_DIR/.dashboard_ui.pid"
+DASHBOARD_UI_LOG="$BUILD_DIR/.dashboard_ui.log"
+DASHBOARD_UI_STARTED_BY_THIS_CALL=0
+
+dashboard_ui_is_ready() {
+    http_code=$(curl -s -o /dev/null -w "%{http_code}" \
+        --max-time 2 \
+        "http://127.0.0.1:$DASHBOARD_UI_PORT/resource-manifest.json" 2>/dev/null) || http_code="000"
+    [ "$http_code" = "200" ]
+}
+
+wait_for_dashboard_ui() {
+    max_wait="${1:-60}"
+    ui_elapsed=0
+    while [ "$ui_elapsed" -lt "$max_wait" ]; do
+        if dashboard_ui_is_ready; then
+            return 0
+        fi
+        sleep 1
+        ui_elapsed=$((ui_elapsed + 1))
+    done
+    return 1
+}
+
+dashboard_terminate_process_tree() {
+    local dashboard_tree_pid="$1"
+    local dashboard_tree_signal="${2:-TERM}"
+    local dashboard_child_pid
+    for dashboard_child_pid in $(ps -o pid= --ppid "$dashboard_tree_pid" 2>/dev/null); do
+        dashboard_terminate_process_tree "$dashboard_child_pid" "$dashboard_tree_signal"
+    done
+    kill -"$dashboard_tree_signal" "$dashboard_tree_pid" 2>/dev/null || true
+}
+
+start_dashboard_ui() {
+    require_cmd npm
+    require_cmd curl
+    if [ ! -f "$DASHBOARD_UI_DIR/package.json" ]; then
+        log_error "Dashboard UI package not found: $DASHBOARD_UI_DIR/package.json"
+        return 1
+    fi
+
+    if dashboard_ui_is_ready; then
+        if [ -f "$DASHBOARD_UI_PID_FILE" ] &&
+           ! kill -0 "$(cat "$DASHBOARD_UI_PID_FILE")" 2>/dev/null; then
+            rm -f "$DASHBOARD_UI_PID_FILE"
+        fi
+        log_info "Dashboard UI already available at http://127.0.0.1:$DASHBOARD_UI_PORT"
+        return 0
+    fi
+
+    mkdir -p "$BUILD_DIR"
+    if [ -f "$DASHBOARD_UI_PID_FILE" ]; then
+        dashboard_ui_pid=$(cat "$DASHBOARD_UI_PID_FILE")
+        if kill -0 "$dashboard_ui_pid" 2>/dev/null; then
+            log_info "Dashboard UI is starting (PID $dashboard_ui_pid)..."
+        else
+            rm -f "$DASHBOARD_UI_PID_FILE"
+            dashboard_ui_pid=""
+        fi
+    else
+        dashboard_ui_pid=""
+    fi
+
+    if [ -z "$dashboard_ui_pid" ]; then
+        log_step "Starting dashboard UI"
+        log_info "UI server : http://127.0.0.1:$DASHBOARD_UI_PORT"
+        (
+            cd "$DASHBOARD_UI_DIR"
+            trap '' HUP
+            PORT="$DASHBOARD_UI_PORT" npm run start &
+            dashboard_ui_command_pid=$!
+            trap 'exit 0' INT TERM
+            trap 'dashboard_terminate_process_tree "$dashboard_ui_command_pid"' EXIT
+            wait "$dashboard_ui_command_pid"
+        ) > "$DASHBOARD_UI_LOG" 2>&1 < /dev/null &
+        dashboard_ui_pid=$!
+        echo "$dashboard_ui_pid" > "$DASHBOARD_UI_PID_FILE"
+        DASHBOARD_UI_STARTED_BY_THIS_CALL=1
+    fi
+
+    if ! wait_for_dashboard_ui 60; then
+        log_error "Dashboard UI did not become ready within 60s."
+        if [ -f "$DASHBOARD_UI_LOG" ]; then
+            log_error "Dashboard UI log:"
+            cat "$DASHBOARD_UI_LOG" >&2
+        fi
+        stop_dashboard_ui
+        return 1
+    fi
+    log_info "Dashboard UI is ready at http://127.0.0.1:$DASHBOARD_UI_PORT"
+}
+
+stop_dashboard_ui() {
+    if [ ! -f "$DASHBOARD_UI_PID_FILE" ]; then
+        return 0
+    fi
+    if [ "$DASHBOARD_UI_STARTED_BY_THIS_CALL" != "1" ] && [ "${1:-}" != "force" ]; then
+        return 0
+    fi
+
+    dashboard_ui_pid=$(cat "$DASHBOARD_UI_PID_FILE")
+    if kill -0 "$dashboard_ui_pid" 2>/dev/null; then
+        log_info "Stopping dashboard UI (PID $dashboard_ui_pid)"
+        dashboard_terminate_process_tree "$dashboard_ui_pid"
+        ui_stop_wait=0
+        while [ "$ui_stop_wait" -lt 10 ] && kill -0 "$dashboard_ui_pid" 2>/dev/null; do
+            sleep 1
+            ui_stop_wait=$((ui_stop_wait + 1))
+        done
+        if kill -0 "$dashboard_ui_pid" 2>/dev/null; then
+            log_warn "Dashboard UI did not stop gracefully; sending SIGKILL..."
+            dashboard_terminate_process_tree "$dashboard_ui_pid" KILL
+        fi
+        wait "$dashboard_ui_pid" 2>/dev/null || true
+        ui_stop_wait=0
+        while [ "$ui_stop_wait" -lt 10 ] && dashboard_ui_is_ready; do
+            sleep 1
+            ui_stop_wait=$((ui_stop_wait + 1))
+        done
+        if dashboard_ui_is_ready; then
+            log_warn "Dashboard UI still responds after shutdown."
+        fi
+    fi
+    rm -f "$DASHBOARD_UI_PID_FILE"
+}
+
 # ─── Start MCP server ───────────────────────────────────────────────────────
 
 start_server() {
@@ -211,14 +348,34 @@ start_server() {
     fi
 
     log_step "Starting FastMCP server"
+    start_dashboard_ui
     log_info "Binary : $server_bin"
     log_info "Port   : $SERVER_PORT"
+    log_info "Transport : $SERVER_TRANSPORT"
+    log_info "Protocol  : $SERVER_PROTOCOL"
+    log_info "Dashboard : http://127.0.0.1:$DASHBOARD_UI_PORT"
     log_info "Press Ctrl+C to stop."
     echo ""
 
-    FASTMCP_MCP_DEBUG="${FASTMCP_MCP_DEBUG:-0}" exec "$server_bin" \
-        --port="$SERVER_PORT" \
-        --protocol=all
+    trap 'stop_dashboard_ui' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    if [ "$SERVER_TRANSPORT" = "stdio" ]; then
+        FASTMCP_MCP_DEBUG="${FASTMCP_MCP_DEBUG:-0}" \
+        MCP_APP_RESOURCE_SERVER_PORT="$DASHBOARD_UI_PORT" \
+            "$server_bin" \
+            --port="$SERVER_PORT" \
+            --transport="$SERVER_TRANSPORT" \
+            --protocol="$SERVER_PROTOCOL" \
+            1>&3
+    else
+        FASTMCP_MCP_DEBUG="${FASTMCP_MCP_DEBUG:-0}" \
+        MCP_APP_RESOURCE_SERVER_PORT="$DASHBOARD_UI_PORT" \
+            "$server_bin" \
+            --port="$SERVER_PORT" \
+            --transport="$SERVER_TRANSPORT" \
+            --protocol="$SERVER_PROTOCOL"
+    fi
 }
 
 # ─── Start MCP server in background ─────────────────────────────────────────
@@ -233,6 +390,8 @@ start_server_daemon() {
         exit 1
     fi
 
+    start_dashboard_ui
+
     if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
         log_warn "MCP server already running (PID $(cat "$PID_FILE"))"
         return 0
@@ -240,11 +399,16 @@ start_server_daemon() {
 
     log_step "Starting FastMCP server in background"
     log_info "Port   : $SERVER_PORT"
+    log_info "Transport : $SERVER_TRANSPORT"
+    log_info "Protocol  : $SERVER_PROTOCOL"
     echo ""
 
-    FASTMCP_MCP_DEBUG="${FASTMCP_MCP_DEBUG:-0}" nohup "$server_bin" \
+    FASTMCP_MCP_DEBUG="${FASTMCP_MCP_DEBUG:-0}" \
+    MCP_APP_RESOURCE_SERVER_PORT="$DASHBOARD_UI_PORT" \
+    nohup "$server_bin" \
         --port="$SERVER_PORT" \
-        --protocol=all \
+        --transport="$SERVER_TRANSPORT" \
+        --protocol="$SERVER_PROTOCOL" \
         > "$BUILD_DIR/.mcp_server.log" 2>&1 &
 
     echo $! > "$PID_FILE"
@@ -255,34 +419,34 @@ start_server_daemon() {
 # ─── Stop MCP server ────────────────────────────────────────────────────────
 
 stop_server() {
-    if [ ! -f "$PID_FILE" ]; then
-        log_warn "No PID file found at $PID_FILE"
-        log_warn "Server may not be running in daemon mode."
-        return 0
-    fi
-
-    pid=$(cat "$PID_FILE")
-    if kill -0 "$pid" 2>/dev/null; then
-        log_step "Stopping MCP server (PID $pid)"
-        kill "$pid" 2>/dev/null || true
-        # Wait up to 10 seconds for graceful shutdown
-        for i in $(seq 1 10); do
-            if ! kill -0 "$pid" 2>/dev/null; then
-                break
-            fi
-            sleep 1
-        done
-        # Force kill if still running
+    if [ -f "$PID_FILE" ]; then
+        pid=$(cat "$PID_FILE")
         if kill -0 "$pid" 2>/dev/null; then
-            log_warn "Server did not stop gracefully, sending SIGKILL..."
-            kill -9 "$pid" 2>/dev/null || true
+            log_step "Stopping MCP server (PID $pid)"
+            kill "$pid" 2>/dev/null || true
+            # Wait up to 10 seconds for graceful shutdown
+            for i in $(seq 1 10); do
+                if ! kill -0 "$pid" 2>/dev/null; then
+                    break
+                fi
+                sleep 1
+            done
+            # Force kill if still running
+            if kill -0 "$pid" 2>/dev/null; then
+                log_warn "Server did not stop gracefully, sending SIGKILL..."
+                kill -9 "$pid" 2>/dev/null || true
+            fi
+            log_info "Server stopped."
+        else
+            log_info "Server (PID $pid) was not running."
         fi
         rm -f "$PID_FILE"
-        log_info "Server stopped."
     else
-        log_info "Server (PID $pid) was not running."
-        rm -f "$PID_FILE"
+        log_warn "No PID file found at $PID_FILE"
+        log_warn "Server may not be running in daemon mode."
     fi
+
+    stop_dashboard_ui force
 }
 
 # ─── Server health check ────────────────────────────────────────────────────
@@ -301,9 +465,17 @@ wait_for_server() {
     rest_port=$((SERVER_PORT + 1))
     elapsed=0
     while [ "$elapsed" -lt "$max_wait" ]; do
-        if curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:$rest_port/" 2>/dev/null | grep -q "200"; then
+        if [ "$SERVER_PROTOCOL" = "rest" ]; then
+            http_code=$(curl -s -o /dev/null -w "%{http_code}" \
+                --max-time 2 "http://127.0.0.1:$rest_port/" 2>/dev/null) || http_code="000"
+        else
+            mcp_body='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"build-script-health-check","version":"1.0"}}}'
+            http_code=$(curl -s -o /dev/null -w "%{http_code}" \
+                --max-time 2 -X POST -H "Content-Type: application/json" \
+                -d "$mcp_body" "http://127.0.0.1:$SERVER_PORT/mcp" 2>/dev/null) || http_code="000"
+        fi
+        if [ "$http_code" = "200" ]; then
             log_info "Server is ready (took ${elapsed}s)."
-            # Give the detached REST thread a moment to fully initialize
             sleep 2
             return 0
         fi
@@ -340,6 +512,7 @@ test_server() {
     rest_url="http://127.0.0.1:$rest_port/"
     swagger_url="http://127.0.0.1:$rest_port/swagger"
     openapi_url="http://127.0.0.1:$rest_port/openapi.json"
+    dashboard_manifest_url="http://127.0.0.1:$DASHBOARD_UI_PORT/resource-manifest.json"
 
     passed=0
     failed=0
@@ -362,42 +535,51 @@ test_server() {
     log_info "Checking endpoints:"
     echo ""
 
-    check_endpoint "REST homepage"       "$rest_url" "GET"
-    check_endpoint "Swagger UI"          "$swagger_url" "GET"
-    check_endpoint "OpenAPI JSON"        "$openapi_url" "GET"
-    # MCP uses JSON-RPC over HTTP POST — send a minimal initialize request
-    mcp_body='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}'
-    mcp_http_code=$(curl -s -o /dev/null -w "%{http_code}" \
-        -X POST \
-        -H "Content-Type: application/json" \
-        -d "$mcp_body" \
-        "$mcp_url" 2>/dev/null) || mcp_http_code="000"
-    if [ "$mcp_http_code" = "200" ]; then
-        log_info "  [PASS] MCP endpoint → $mcp_http_code"
-        passed=$((passed + 1))
-    else
-        log_error "  [FAIL] MCP endpoint → $mcp_http_code"
-        failed=$((failed + 1))
+    check_endpoint "Dashboard UI resource manifest" "$dashboard_manifest_url" "GET"
+
+    if [ "$SERVER_PROTOCOL" != "mcp" ]; then
+        check_endpoint "REST homepage" "$rest_url" "GET"
+        check_endpoint "Swagger UI" "$swagger_url" "GET"
+        check_endpoint "OpenAPI JSON" "$openapi_url" "GET"
     fi
 
-    echo ""
-    log_info "Tool listing via REST:"
-    tools_response=$(curl -s "http://127.0.0.1:$rest_port/api/tools" 2>/dev/null || echo "{}")
-    if [ "$tools_response" != "{}" ] && [ -n "$tools_response" ]; then
-        tool_count=$(echo "$tools_response" | grep -c '"name"' || true)
-        log_info "  Found $tool_count tool(s) registered."
-        echo "$tools_response" | head -20
-        echo "  ..."
-        passed=$((passed + 1))
-    else
-        log_warn "  No tools found or endpoint returned empty."
-        log_warn "  (This may indicate plugins failed to load — check the server log)"
-        # Don't count as failure if server is running but has no plugins
-        if server_is_running; then
-            log_info "  Server is running — tool count is informational."
+    if [ "$SERVER_PROTOCOL" != "rest" ]; then
+        # MCP uses JSON-RPC over HTTP POST — send a minimal initialize request.
+        mcp_body='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}'
+        mcp_http_code=$(curl -s -o /dev/null -w "%{http_code}" \
+            -X POST \
+            -H "Content-Type: application/json" \
+            -d "$mcp_body" \
+            "$mcp_url" 2>/dev/null) || mcp_http_code="000"
+        if [ "$mcp_http_code" = "200" ]; then
+            log_info "  [PASS] MCP endpoint → $mcp_http_code"
             passed=$((passed + 1))
         else
+            log_error "  [FAIL] MCP endpoint → $mcp_http_code"
             failed=$((failed + 1))
+        fi
+    fi
+
+    if [ "$SERVER_PROTOCOL" != "mcp" ]; then
+        echo ""
+        log_info "Tool listing via REST:"
+        tools_response=$(curl -s "http://127.0.0.1:$rest_port/api/tools" 2>/dev/null || echo "{}")
+        if [ "$tools_response" != "{}" ] && [ -n "$tools_response" ]; then
+            tool_count=$(echo "$tools_response" | grep -c '"name"' || true)
+            log_info "  Found $tool_count tool(s) registered."
+            echo "$tools_response" | head -20
+            echo "  ..."
+            passed=$((passed + 1))
+        else
+            log_warn "  No tools found or endpoint returned empty."
+            log_warn "  (This may indicate plugins failed to load — check the server log)"
+            # Don't count as failure if server is running but has no plugins.
+            if server_is_running; then
+                log_info "  Server is running — tool count is informational."
+                passed=$((passed + 1))
+            else
+                failed=$((failed + 1))
+            fi
         fi
     fi
 
@@ -429,8 +611,13 @@ start_inspector() {
     rest_port=$((SERVER_PORT + 1))
     inspector_url="http://127.0.0.1:6274"
 
-    log_info "MCP server       → http://127.0.0.1:$SERVER_PORT/mcp"
-    log_info "REST server      → http://127.0.0.1:$rest_port/"
+    if [ "$SERVER_PROTOCOL" != "rest" ]; then
+        log_info "MCP server       → http://127.0.0.1:$SERVER_PORT/mcp"
+    fi
+    if [ "$SERVER_PROTOCOL" != "mcp" ]; then
+        log_info "REST server      → http://127.0.0.1:$rest_port/"
+    fi
+    log_info "Dashboard UI     → http://127.0.0.1:$DASHBOARD_UI_PORT"
     log_info "MCP Inspector UI → $inspector_url"
     echo ""
     log_info "Opening MCP Inspector in your browser..."
@@ -492,10 +679,10 @@ Usage: ./build.sh <command> [options]
 
 Commands:
   build              Build the project (configure + compile)
-  start              Build + start MCP server in foreground
-  start-daemon       Build + start MCP server in background (port $SERVER_PORT)
+  start              Build + start MCP server and dashboard UI in foreground
+  start-daemon       Build + start MCP server and dashboard UI in background
   stop               Stop the background MCP server
-  test               Start server, run diagnostics, then stop
+  test               Start UI and server, run diagnostics, then stop
   inspector          Build + start MCP server + MCP Inspector web UI
   clean              Remove the build directory
   help               Show this help message
@@ -509,22 +696,83 @@ Environment variables:
   CLEAN_BUILD         Wipe build dir before building (0 or 1)
   FORCE_RECOMPILE     Wipe FetchContent stamps and rebuild (0 or 1)
   SERVER_PORT         MCP server port (default: 5432)
+  SERVER_TRANSPORT    Server transport: http or stdio (default: http)
+  SERVER_PROTOCOL     HTTP protocol set: mcp, rest, or all (default: all)
   LOG_LEVEL           Log level: DEBUG, INFO, WARN, ERROR (default: INFO)
   FASTMCP_MCP_DEBUG   Enable MCP debug logging (0 or 1)
 
 Examples:
   ./build.sh build                       # Build only
-  SERVER_PORT=8080 ./build.sh start      # Start on port 8080
+  SERVER_PORT=8080 ./build.sh start      # Start HTTP server on port 8080
+  ./build.sh start --transport=stdio     # Start MCP over stdio
+  ./build.sh start --transport=http --protocol=mcp
+  ./build.sh start --transport=http --protocol=rest
   LOG_LEVEL=DEBUG ./build.sh build       # Verbose build
   ./build.sh inspector                   # Build + server + web UI
+
+The dashboard UI starts automatically on port 6543 for server start, daemon,
+test, and inspector commands. The stop command also stops the UI.
 EOF
 }
 
 # ─── Main entry point ───────────────────────────────────────────────────────
 
 CMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake"
+COMMAND="${1:-build}"
+if [ "$#" -gt 0 ]; then
+    shift
+fi
 
-case "${1:-build}" in
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --transport=*)
+            SERVER_TRANSPORT="${1#--transport=}"
+            ;;
+        --protocol=*)
+            SERVER_PROTOCOL="${1#--protocol=}"
+            ;;
+        *)
+            log_error "Unknown option: $1"
+            show_help
+            exit 1
+            ;;
+    esac
+    shift
+done
+
+case "$COMMAND" in
+    start|start-daemon|test|inspector)
+        case "$SERVER_TRANSPORT" in
+            http|stdio) ;;
+            *)
+                log_error "Invalid transport: $SERVER_TRANSPORT (expected http or stdio)"
+                exit 1
+                ;;
+        esac
+        case "$SERVER_PROTOCOL" in
+            mcp|rest|all) ;;
+            *)
+                log_error "Invalid protocol: $SERVER_PROTOCOL (expected mcp, rest, or all)"
+                exit 1
+                ;;
+        esac
+        if [ "$COMMAND" != "start" ] && [ "$SERVER_TRANSPORT" != "http" ]; then
+            log_error "'$COMMAND' requires --transport=http; stdio is a foreground, host-managed transport."
+            exit 1
+        fi
+        if [ "$COMMAND" = "inspector" ] && [ "$SERVER_PROTOCOL" = "rest" ]; then
+            log_error "'inspector' requires --protocol=mcp or --protocol=all."
+            exit 1
+        fi
+        ;;
+esac
+
+if [ "$COMMAND" = "start" ] && [ "$SERVER_TRANSPORT" = "stdio" ]; then
+    # Keep build/startup diagnostics off the MCP protocol output stream.
+    exec 3>&1 1>&2
+fi
+
+case "$COMMAND" in
     build)
         # Prerequisites
         require_cmd git
@@ -650,7 +898,10 @@ case "${1:-build}" in
             stop_server
             exit 1
         }
-        test_server
+        if ! test_server; then
+            stop_server
+            exit 1
+        fi
         stop_server
         ;;
 

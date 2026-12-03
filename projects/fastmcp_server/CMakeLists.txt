@@ -79,6 +79,7 @@ target_link_libraries(fastmcp_server
     cmd_sdk
     cppmcp::server
     cppmcp::transport_http
+    cppmcp::transport_stdio
     nlohmann_json::nlohmann_json
 )
 

@@ -165,6 +165,23 @@ You can specify port and plugins:
 ./build/bin/fastmcp_server --port=8080 --plugins=./build/lib/libmath_cmd_provider.so,./build/lib/libother_plugin.so
 ```
 
+### Choose the server transport and HTTP protocols
+HTTP is the default transport. Use `--protocol` to select the HTTP endpoints:
+
+```bash
+./build/bin/fastmcp_server --transport=http --protocol=mcp
+./build/bin/fastmcp_server --transport=http --protocol=rest
+./build/bin/fastmcp_server --transport=http --protocol=all
+```
+
+For an MCP host that launches the server as a child process, use stdio. This
+mode serves MCP over stdin/stdout only; it does not start the HTTP MCP or REST
+servers:
+
+```bash
+./build/bin/fastmcp_server --transport=stdio
+```
+
 ### Server port
 The server listens on port `5432` by default, configurable via `--port`.
 

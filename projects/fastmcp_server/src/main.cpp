@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cctype>
 #include <csignal>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -33,9 +34,11 @@
 #include <vector>
 
 // ── cppmcp SDK ────────────────────────────────────────────────────────────
+#include <cppmcp/core/connection.hpp>
 #include <cppmcp/server.hpp>
 #include <cppmcp/server/features.hpp>
 #include <cppmcp/transport/http.hpp>
+#include <cppmcp/transport/stdio.hpp>
 
 // ── Auxiliary HTTP ────────────────────────────────────────────────────────
 #include <httplib.h>
@@ -68,11 +71,14 @@ constexpr int kDefaultServerPort = CMDSDK_SERVER_PORT;
 
 using ProtocolMode = fastmcp::ProtocolMode;
 
+enum class TransportMode { HTTP, STDIO };
+
 struct ServerConfig
 {
     int                              port          = kDefaultServerPort;
     std::vector<std::filesystem::path> plugin_paths;
     ProtocolMode                     protocol_mode = ProtocolMode::ALL;
+    TransportMode                    transport_mode = TransportMode::HTTP;
 };
 
 // ── Logging (also called from PluginRegistration.cpp via extern) ──────────
@@ -128,11 +134,19 @@ ServerConfig parseArguments(int argc, char** argv)
             else if (m == "all")  cfg.protocol_mode = ProtocolMode::ALL;
             else { std::cerr << "Invalid protocol: " << m << '\n'; exit(1); }
         }
+        else if (StringUtils::beginsWith(arg, "--transport="))
+        {
+            std::string m = arg.substr(12);
+            if      (m == "http")  cfg.transport_mode = TransportMode::HTTP;
+            else if (m == "stdio") cfg.transport_mode = TransportMode::STDIO;
+            else { std::cerr << "Invalid transport: " << m << '\n'; exit(1); }
+        }
         else
         {
             std::cerr << "Unknown argument: " << arg << '\n'
                       << "Usage: " << argv[0]
-                      << " [--port=PORT] [--plugins=P1,P2,...] [--protocol=mcp|rest|all]\n";
+                      << " [--transport=http|stdio] [--port=PORT] [--plugins=P1,P2,...]"
+                         " [--protocol=mcp|rest|all]\n";
             exit(1);
         }
     }
@@ -163,6 +177,44 @@ bool addRuntimeResource(std::vector<RuntimeResource>& resources,
     }
     resources.push_back(std::move(resource));
     return true;
+}
+
+void runStdioServer(cppmcp::Server& server)
+{
+    auto transport = std::make_shared<cppmcp::transport::StdioServerTransport>();
+    transport->set_stdout_guard(true);
+    auto connection = std::make_shared<cppmcp::core::Connection>(transport);
+
+    connection->set_request_handler([&server, transport](const cppmcp::core::Request& request)
+    {
+        auto response = server.handle_message(request);
+        if (std::holds_alternative<cppmcp::core::ResultResponse>(response) ||
+            std::holds_alternative<cppmcp::core::ErrorResponse>(response))
+            transport->send(response);
+    });
+    connection->set_notification_handler([&server](const cppmcp::core::Notification& notification)
+    {
+        (void)server.handle_notification(notification);
+    });
+
+    std::mutex done_mutex;
+    std::condition_variable done_cv;
+    bool done = false;
+    transport->on_close([&](cppmcp::core::CloseReason)
+    {
+        {
+            std::lock_guard<std::mutex> lock(done_mutex);
+            done = true;
+        }
+        done_cv.notify_one();
+    });
+
+    connection->start();
+    {
+        std::unique_lock<std::mutex> lock(done_mutex);
+        done_cv.wait(lock, [&done] { return done; });
+    }
+    connection->close();
 }
 
 // ── MCP server factory ─────────────────────────────────────────────────────
@@ -256,6 +308,9 @@ createConfiguredMcpServer(const cmdsdk::CommandRegistry& registry,
 int main(int argc, char** argv)
 {
     ServerConfig config = parseArguments(argc, argv);
+    if (config.transport_mode == TransportMode::STDIO)
+        std::cout.rdbuf(std::cerr.rdbuf());
+
     gMcpDebug.store(envFlagEnabled("FASTMCP_MCP_DEBUG", false));
     const bool mcp_debug          = gMcpDebug.load();
 
@@ -263,8 +318,9 @@ int main(int argc, char** argv)
         config.plugin_paths = fastmcp::getAllPluginsInLib(argv[0]);
 
     // ── Load plugins ───────────────────────────────────────────────────────
+    // Keep plugin code loaded through destruction of SDK static provider registrars.
+    static PluginLoader        loader;
     cmdsdk::CommandRegistry    registry;
-    PluginLoader               loader;
     cmdsdk::OpenApiAggregator  api_aggregator;
     bool                       loaded_at_least_one = false;
 
@@ -282,7 +338,8 @@ int main(int argc, char** argv)
         }
     }
 
-    fastmcp::buildOpenApiAggregator(registry, api_aggregator);
+    if (config.transport_mode == TransportMode::HTTP)
+        fastmcp::buildOpenApiAggregator(registry, api_aggregator);
 
     if (!loaded_at_least_one)
         std::cerr << "Warning: no plugins loaded.\n";
@@ -326,6 +383,13 @@ int main(int argc, char** argv)
                 return std::string("Error: " + err);
             }
         }, mcp_debug);
+    }
+
+    if (config.transport_mode == TransportMode::STDIO)
+    {
+        auto mcp_server = createConfiguredMcpServer(registry, resources);
+        runStdioServer(*mcp_server);
+        return 0;
     }
 
     // ── Auxiliary REST server ─────────────────────────────────────────────
