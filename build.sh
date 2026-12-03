@@ -13,7 +13,7 @@
 #   ./build.sh inspector    # Build + start MCP server + MCP Inspector (web UI)
 #   ./build.sh clean        # Remove build directory
 #   ./build.sh help         # Show this help
-#   ./build.sh start --transport=stdio
+#   ./build.sh start --transport=stdio # Start Inspector with a stdio server
 #   ./build.sh start --transport=http --protocol=mcp
 #
 # Environment variables:
@@ -347,13 +347,20 @@ start_server() {
         exit 1
     fi
 
-    log_step "Starting FastMCP server"
+    if [ "$SERVER_TRANSPORT" = "stdio" ]; then
+        log_step "Starting MCP Inspector with stdio server"
+    else
+        log_step "Starting FastMCP server"
+    fi
     start_dashboard_ui
     log_info "Binary : $server_bin"
     log_info "Port   : $SERVER_PORT"
     log_info "Transport : $SERVER_TRANSPORT"
     log_info "Protocol  : $SERVER_PROTOCOL"
     log_info "Dashboard : http://127.0.0.1:$DASHBOARD_UI_PORT"
+    if [ "$SERVER_TRANSPORT" = "stdio" ]; then
+        log_info "Inspector : http://127.0.0.1:6274"
+    fi
     log_info "Press Ctrl+C to stop."
     echo ""
 
@@ -363,11 +370,15 @@ start_server() {
     if [ "$SERVER_TRANSPORT" = "stdio" ]; then
         FASTMCP_MCP_DEBUG="${FASTMCP_MCP_DEBUG:-0}" \
         MCP_APP_RESOURCE_SERVER_PORT="$DASHBOARD_UI_PORT" \
+            npx @modelcontextprotocol/inspector \
+            --web \
+            --transport stdio \
+            --cwd "$PWD" \
+            -- \
             "$server_bin" \
             --port="$SERVER_PORT" \
             --transport="$SERVER_TRANSPORT" \
-            --protocol="$SERVER_PROTOCOL" \
-            1>&3
+            --protocol="$SERVER_PROTOCOL"
     else
         FASTMCP_MCP_DEBUG="${FASTMCP_MCP_DEBUG:-0}" \
         MCP_APP_RESOURCE_SERVER_PORT="$DASHBOARD_UI_PORT" \
@@ -679,7 +690,7 @@ Usage: ./build.sh <command> [options]
 
 Commands:
   build              Build the project (configure + compile)
-  start              Build + start MCP server and dashboard UI in foreground
+  start              Build + start HTTP server or stdio Inspector in foreground
   start-daemon       Build + start MCP server and dashboard UI in background
   stop               Stop the background MCP server
   test               Start UI and server, run diagnostics, then stop
@@ -704,7 +715,7 @@ Environment variables:
 Examples:
   ./build.sh build                       # Build only
   SERVER_PORT=8080 ./build.sh start      # Start HTTP server on port 8080
-  ./build.sh start --transport=stdio     # Start MCP over stdio
+  ./build.sh start --transport=stdio     # Inspector starts the server over stdio
   ./build.sh start --transport=http --protocol=mcp
   ./build.sh start --transport=http --protocol=rest
   LOG_LEVEL=DEBUG ./build.sh build       # Verbose build
@@ -768,8 +779,8 @@ case "$COMMAND" in
 esac
 
 if [ "$COMMAND" = "start" ] && [ "$SERVER_TRANSPORT" = "stdio" ]; then
-    # Keep build/startup diagnostics off the MCP protocol output stream.
-    exec 3>&1 1>&2
+    # Keep build and Inspector diagnostics off stdout.
+    exec 1>&2
 fi
 
 case "$COMMAND" in
