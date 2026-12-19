@@ -16,7 +16,8 @@ A multi-project C/C++ framework for exposing command plugins through a FastMCP-s
 
 This repository is structured so that:
 - one project builds an executable server (`fastmcp_server`)
-- one project builds a shared SDK (`cmd_sdk`) used by command developers
+- `cmd_sdk` provides command abstractions and a command registry
+- `mcp_sdk` provides typed MCP provider registries and a versioned plugin API
 - plugin projects build shared libraries (`.so`/`.dll`) that register commands and business logic
 
 The server publishes command metadata (name, description, parameters, validation rules, subtype docs) as MCP tools and allows invocation over MCP JSON-RPC over HTTP.
@@ -38,6 +39,9 @@ The server publishes command metadata (name, description, parameters, validation
 - `projects/cmd_sdk/`
   - c/c++ SDK shared library with command abstractions and registry
   - headers under `projects/cmd_sdk/include/cmdsdk/`
+- `projects/mcp_sdk/`
+  - MCP provider SDK, cppmcp dependency setup, and versioned provider entry point
+  - headers under `projects/mcp_sdk/include/mcpsdk/`
 - `projects/plugins/math_cmd_provider/`
   - c/c++ sample plugin shared library with one `SubCmd` implementation (`math.calculate`)
 - `projects/fastmcp_server/`
@@ -110,6 +114,15 @@ Inside that function, the plugin registers command metadata plus a factory funct
 
 The server exposes these as MCP tools via the `/mcp` endpoint.
 
+### 6) MCP provider SDK
+
+`projects/mcp_sdk/include/mcpsdk/McpProviderRegistry.hpp` defines the typed
+prompt, tool, and resource provider registries. MCP plugins export
+`RegisterMcpProvidersV1(mcpsdk::McpProviderRegistry&)`; the server applies
+contributions to a fresh registry for each MCP server instance. The C-linkage
+entry point is versioned, but plugin code and the host must still use compatible
+C++ runtimes and `mcp_sdk` builds.
+
 ## Build
 
 ### Prerequisites
@@ -145,6 +158,9 @@ cmake --build build -j
 - SDK shared library:
   - Linux/macOS: `build/lib/libcmd_sdk.so` / `build/lib/libcmd_sdk.dylib`
   - Windows runtime DLL: `build/bin/cmd_sdk.dll` (import library in `build/lib`)
+- MCP provider SDK:
+  - Linux/macOS: `build/lib/libmcp_sdk.so` / `build/lib/libmcp_sdk.dylib`
+  - Windows runtime DLL: `build/bin/mcp_sdk.dll` (import library in `build/lib`)
 - sample plugin:
   - Linux/macOS: `build/lib/libmath_cmd_provider.so` / `build/lib/libmath_cmd_provider.dylib`
   - Windows runtime DLL: `build/bin/math_cmd_provider.dll` (import library in `build/lib`)
@@ -230,24 +246,37 @@ Expected result includes:
 - `content[0].text` with JSON result from the command
 - `result.value: 42.0`
 
-## Built-in MCP feature samples
+## MCP feature plugin samples
 
-The server registers protocol examples alongside plugin tools:
+The server loads MCP feature providers from the same plugin directory as command
+providers. Each sample is a separate shared library that exports
+`RegisterMcpProvidersV1(mcpsdk::McpProviderRegistry&)` and links to `mcp_sdk`:
 
 - **Prompts and completion:** `sample_greeting` is listed by `prompts/list`;
   complete its `name` argument with `completion/complete`, then fetch it with
   `prompts/get`.
-- **Tasks:** call `sample_long_task` with a `task` object to request asynchronous
-  execution, then use `tasks/get`, `tasks/result`, or `tasks/cancel`.
+- **Completion provider:** `sample_feature_catalog` demonstrates a prompt
+  argument completion provider.
+- **Tasks:** `sample_long_task` is a task-enabled MCP tool. Call it with a
+  `task` object to request asynchronous execution, then use `tasks/get`,
+  `tasks/result`, or `tasks/cancel`.
 - **Elicitation:** `sample_confirm_action` requests a non-sensitive yes/no
   confirmation. A client must support elicitation and continue the returned
   input request.
 - **Sampling and roots:** `sample_client_sampling` and `sample_client_roots`
-  demonstrate the SDK compatibility APIs. The client must provide the relevant
-  capability; these APIs are deprecated by protocol version 2026-07-28.
+  demonstrate client sampling and roots requests. The client must provide the
+  relevant capability; cppmcp currently marks these compatibility calls as
+  deprecated for protocol version 2026-07-28.
 - **Resource subscriptions:** subscribe to `demo://status`, then call
   `sample_update_status` to update it and receive a resource-updated
   notification.
+
+`mcp_sdk` keeps plugin contributions separate from `cmd_sdk`: its typed
+`prompts()`, `tools()`, and `resources()` registries collect per-server
+providers and apply them to cppmcp's runtime registries. MCP tasks are
+task-enabled tool calls; completion belongs to prompt arguments or resource
+templates; sampling, roots, and elicitation are client interactions initiated
+by tools; subscriptions belong to resource providers.
 
 For example, fetch the greeting prompt:
 
@@ -265,6 +294,43 @@ curl -s -X POST http://127.0.0.1:5432/mcp \
 To try subscriptions, send `resources/subscribe` for `demo://status`, then call
 `sample_update_status`. The connected client receives a
 `notifications/resources/updated` notification.
+
+### Register MCP providers from an external plugin
+
+External shared libraries can register prompts, tools, resources, and related
+MCP features through the same `--plugins` option used for command providers.
+Link the plugin against `mcp_sdk` and export the versioned entry point. Register
+each contribution under a unique provider id in its category:
+
+```cpp
+#include <mcpsdk/McpPluginApi.hpp>
+#include <cppmcp/server/features.hpp>
+
+extern "C" MCPSDK_PLUGIN_API void
+RegisterMcpProvidersV1(mcpsdk::McpProviderRegistry& registry) {
+    registry.prompts().addProvider(
+        "external.greeting",
+        [](cppmcp::Server& server) {
+            server.prompt("external_greeting")
+                .description("A prompt supplied by an external plugin.")
+                .argument("name", "Name", "Name to greet", true)
+                .handler([](const cppmcp::examples::CallContext&,
+                            const nlohmann::json& arguments) {
+                    const auto name = arguments.at("name").get<std::string>();
+                    return cppmcp::PromptResult{{{"messages", nlohmann::json::array({
+                        {{"role", "user"},
+                         {"content", {{"type", "text"}, {"text", "Hello " + name}}}}
+                    })}}};
+                });
+        });
+}
+```
+
+Pass the library path with `--plugins=/path/to/provider.so` (comma-separate
+multiple paths). The server retains loaded modules for as long as registered
+provider handlers may be called. Build against the same `mcp_sdk` ABI version
+and compatible C++ runtime as the server; the entry point is versioned as
+`RegisterMcpProvidersV1`.
 
 ## Extending the project
 
@@ -288,6 +354,10 @@ target_link_libraries(my_business_plugin
     nlohmann_json::nlohmann_json
 )
 ```
+
+For an MCP provider plugin, link against `mcp_sdk` instead of `cmd_sdk` and
+export `RegisterMcpProvidersV1`; use `registry.prompts()`, `registry.tools()`,
+or `registry.resources()` for the relevant provider category.
 
 ### B) Implement a command (`Cmd`-based)
 Use this when you do not need internal subtype dispatch.

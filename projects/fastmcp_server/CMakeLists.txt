@@ -7,46 +7,6 @@
 
 cmake_minimum_required(VERSION 3.20)
 
-include(FetchContent)
-
-# ---------------------------------------------------------------------------
-# Recompile control — inherits from root or can be set standalone
-# ---------------------------------------------------------------------------
-option(FORCE_RECOMPILE "Force re-download and recompile of all FetchContent dependencies" OFF)
-
-if(FORCE_RECOMPILE)
-  message(STATUS "FORCE_RECOMPILE=ON — wiping FetchContent stamps for cppmcp")
-  file(REMOVE_RECURSE
-    "${CMAKE_BINARY_DIR}/_deps/cppmcp-subbuild"
-    "${CMAKE_BINARY_DIR}/_deps/cppmcp-src"
-    "${CMAKE_BINARY_DIR}/_deps/cppmcp-build"
-  )
-endif()
-
-set(FETCHCONTENT_UPDATES_DISCONNECTED ON)
-
-# ---------------------------------------------------------------------------
-# cppmcp — cached by shallow clone; recompiles only if GIT_TAG changes
-# ---------------------------------------------------------------------------
-FetchContent_Declare(
-  cppmcp
-  GIT_REPOSITORY https://github.com/devopsnextgenx/nextgenx-mcp-sdk.git
-  GIT_TAG        main
-  GIT_SHALLOW    TRUE
-  GIT_PROGRESS   FALSE
-)
-
-# Disable optional SDK components to minimize compile work.
-set(CPPMCP_BUILD_SHARED    OFF CACHE BOOL "" FORCE)
-set(CPPMCP_BUILD_STATIC    ON  CACHE BOOL "" FORCE)
-set(CPPMCP_BUILD_TESTS     OFF CACHE BOOL "" FORCE)
-set(CPPMCP_BUILD_EXAMPLES  OFF CACHE BOOL "" FORCE)
-set(CPPMCP_BUILD_FUZZERS   OFF CACHE BOOL "" FORCE)
-set(CPPMCP_WITH_TLS        OFF CACHE BOOL "" FORCE)
-set(BUILD_TESTING           OFF CACHE BOOL "" FORCE)
-
-FetchContent_MakeAvailable(cppmcp)
-
 # ---------------------------------------------------------------------------
 # fastmcp_server executable
 # ---------------------------------------------------------------------------
@@ -67,6 +27,10 @@ add_executable(fastmcp_server
   ${FASTMCP_HEADERS}   # listed so IDEs and Ninja track header changes
 )
 
+target_include_directories(fastmcp_server PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
+
 # Mark headers as private so they participate in dependency tracking
 set_target_properties(fastmcp_server PROPERTIES
   CXX_SCAN_FOR_MODULES OFF  # explicit header list above is sufficient
@@ -77,6 +41,7 @@ target_compile_features(fastmcp_server PRIVATE cxx_std_17)
 target_link_libraries(fastmcp_server
   PRIVATE
     cmd_sdk
+    mcp_sdk
     cppmcp::server
     cppmcp::transport_http
     cppmcp::transport_stdio
@@ -98,3 +63,6 @@ target_compile_definitions(fastmcp_server
     CMDSDK_SERVER_PORT=5432
     CMDSDK_SAMPLE_PLUGIN_NAME="${CMAKE_SHARED_LIBRARY_PREFIX}math_cmd_provider${CMAKE_SHARED_LIBRARY_SUFFIX}"
 )
+
+add_subdirectory("${CMAKE_SOURCE_DIR}/projects/plugins/mcp_feature_samples"
+                 "${CMAKE_CURRENT_BINARY_DIR}/mcp_feature_samples")

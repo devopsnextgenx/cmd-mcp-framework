@@ -6,9 +6,9 @@
 // Guard rail: plugin developers MUST NOT define RegisterCommands themselves.
 // Instead, they declare their provider with CMDSDK_REGISTER_PROVIDER(ClassName).
 //
-// A single RegisterCommands symbol is provided by ProviderRegistrar.cpp
-// (compiled into every plugin). It iterates all self-registered factories
-// and calls registerCommand for each one.
+// RegisterCommands is provided by ProviderRegistrar.cpp, compiled into each
+// plugin. The registrar has hidden visibility so its static state is local to
+// that plugin rather than shared through dynamic symbol interposition.
 //
 // Usage (in each CmdProvider .cpp file):
 //
@@ -20,7 +20,9 @@
 // -----------------------------------------------------------------------------
 
 #include <functional>
+#include <iostream>
 #include <memory>
+#include <string>
 #include <type_traits>
 #include <vector>
 
@@ -41,14 +43,20 @@
 
 namespace cmdsdk {
 
+#if defined(_WIN32)
+#define CMDSDK_LOCAL
+#else
+#define CMDSDK_LOCAL __attribute__((visibility("hidden")))
+#endif
+
 // -----------------------------------------------------------------------------
 // ProviderRegistrar
 //
-// A process-global singleton that collects provider factories via static
-// initialisation (before main / RegisterCommands is called).
+// A plugin-local singleton that collects provider factories via static
+// initialisation (before that plugin's RegisterCommands is called).
 // Each CMDSDK_REGISTER_PROVIDER invocation pushes one factory here.
 // -----------------------------------------------------------------------------
-class ProviderRegistrar {
+class CMDSDK_LOCAL ProviderRegistrar {
  public:
   using Factory = std::function<std::unique_ptr<ICmd>()>;
 
@@ -69,21 +77,16 @@ class ProviderRegistrar {
 
   // Called once by RegisterCommands (defined in ProviderRegistrar.cpp).
   // Instantiates each provider once to call buildMetadata(), then registers it.
-  // All factories are guaranteed to produce SubCmd* by AutoRegister's static_assert.
   void registerAll(CommandRegistry& registry) const {
     for (const auto& entry : entries_) {
       auto instance = entry.factory();
-      // Safe: AutoRegister<T> enforces std::is_base_of<SubCmd, T> at compile time.
       auto* provider = static_cast<SubCmd*>(instance.get());
+      const auto metadata = provider->buildMetadata();
 
       std::string error;
-      if (!registry.registerCommand(
-              provider->buildMetadata(),
-              entry.factory,
-              error)) {
-        fprintf(stderr,
-                "[cmdsdk] ProviderRegistrar: failed to register provider: %s\n",
-                error.c_str());
+      if (!registry.registerCommand(metadata, entry.factory, error)) {
+        std::cerr << "[cmdsdk] Failed to register provider '"
+                  << metadata.cmd_name << "': " << error << '\n';
       }
     }
   }
@@ -114,6 +117,8 @@ struct AutoRegister {
 };
 
 }  // namespace cmdsdk
+
+#undef CMDSDK_LOCAL
 
 // -----------------------------------------------------------------------------
 // CMDSDK_REGISTER_PROVIDER(ClassName)

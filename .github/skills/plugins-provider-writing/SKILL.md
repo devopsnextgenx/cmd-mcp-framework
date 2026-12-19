@@ -51,6 +51,26 @@ set_target_properties(<plugin_name> PROPERTIES OUTPUT_NAME "<plugin_name>")
 3. Implement the provider class in the new file.
 4. Rebuild the project so the new provider is compiled into the shared library.
 
+## Add an MCP provider plugin
+
+MCP protocol providers are separate from command providers and use the
+`mcp_sdk` target.
+
+1. Link the plugin shared library against `mcp_sdk`.
+2. Include `mcpsdk/McpPluginApi.hpp`.
+3. Export `RegisterMcpProvidersV1(mcpsdk::McpProviderRegistry&)`.
+4. Register contributions through the typed category registry:
+   - `registry.prompts()` for prompts (completion belongs to prompt arguments)
+   - `registry.tools()` for MCP tools, including task-enabled tools and tools
+     that request sampling, roots, or elicitation from the client
+   - `registry.resources()` for resources and resource templates
+
+Use unique provider ids within each category. The server invokes these
+registrations for each MCP server instance and keeps the plugin library loaded
+while its handlers are active. Do not add a separate task, completion,
+sampling, roots, elicitation, or subscription registry unless the protocol
+model requires a distinct server-owned provider type.
+
 ### Provider implementation pattern
 A provider should typically:
 

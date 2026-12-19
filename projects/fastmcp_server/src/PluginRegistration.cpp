@@ -381,11 +381,17 @@ namespace fastmcp
     // ==========================================================================
 
     #if defined(_WIN32)
-    static const std::set<std::string> kNonPluginLibs = { "cmd_sdk.dll" };
+    static const std::set<std::string> kNonPluginLibs = {
+        "cmd_sdk.dll", "cmdsdk_bridge.dll", "mcp_sdk.dll"
+    };
     #elif defined(__APPLE__)
-    static const std::set<std::string> kNonPluginLibs = { "libcmd_sdk.dylib" };
+    static const std::set<std::string> kNonPluginLibs = {
+        "libcmd_sdk.dylib", "libcmdsdk_bridge.dylib", "libmcp_sdk.dylib"
+    };
     #else
-    static const std::set<std::string> kNonPluginLibs = { "libcmd_sdk.so" };
+    static const std::set<std::string> kNonPluginLibs = {
+        "libcmd_sdk.so", "libcmdsdk_bridge.so", "libmcp_sdk.so"
+    };
     #endif
 
     std::vector<std::filesystem::path> getAllPluginsInLib(const char* argv0)

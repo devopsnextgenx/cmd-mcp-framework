@@ -45,7 +45,6 @@
 #include <nlohmann/json.hpp>
 
 #include "FastMcpStringUtils.hpp"
-#include "McpFeatureSamples.hpp"
 #include "PluginLoader.hpp"
 #include "PluginRegistration.hpp"
 #include "FastMcpLogger.hpp"
@@ -222,7 +221,8 @@ void runStdioServer(cppmcp::Server& server)
 
 std::unique_ptr<cppmcp::Server>
 createConfiguredMcpServer(const cmdsdk::CommandRegistry& registry,
-                          const std::vector<RuntimeResource>& resources)
+                          const std::vector<RuntimeResource>& resources,
+                          PluginLoader& plugin_loader)
 {
     const auto server_instance_id = ++gMcpServerInstanceCounter;
     const bool mcp_debug          = gMcpDebug.load();
@@ -290,7 +290,9 @@ createConfiguredMcpServer(const cmdsdk::CommandRegistry& registry,
             mcp_server->features().add_resource(std::move(definition));
         }
 
-        fastmcp::registerMcpFeatureSamples(*mcp_server);
+        mcpsdk::McpProviderRegistry mcp_provider_registry;
+        plugin_loader.registerMcpProviders(mcp_provider_registry);
+        mcp_provider_registry.registerProviders(*mcp_server);
 
         return mcp_server;
     }
@@ -390,7 +392,7 @@ int main(int argc, char** argv)
 
     if (config.transport_mode == TransportMode::STDIO)
     {
-        auto mcp_server = createConfiguredMcpServer(registry, resources);
+        auto mcp_server = createConfiguredMcpServer(registry, resources, loader);
         runStdioServer(*mcp_server);
         return 0;
     }
@@ -430,7 +432,7 @@ int main(int argc, char** argv)
     std::unique_ptr<cppmcp::transport::HttpServerHandle> mcp_runner;
     if (config.protocol_mode != ProtocolMode::REST_ONLY)
     {
-        mcp_server = createConfiguredMcpServer(registry, resources);
+        mcp_server = createConfiguredMcpServer(registry, resources, loader);
 
         cppmcp::transport::HttpOptions mcp_options;
         mcp_options.bind_address = "0.0.0.0";

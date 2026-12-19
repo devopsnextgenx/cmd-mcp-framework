@@ -2,7 +2,6 @@ add_library(cmd_sdk SHARED
   src/Cmd.cpp
   src/SubCmd.cpp
   src/CommandRegistry.cpp
-  src/ProviderRegistrar.cpp
 )
 
 set(CMDSDK_REGISTRAR_SRC

@@ -27,7 +27,7 @@ include(FetchContent)
 set(FETCHCONTENT_UPDATES_DISCONNECTED ON)
 
 if(FORCE_RECOMPILE)
-  message(STATUS "FORCE_RECOMPILE=ON — wiping FetchContent stamps for nlohmann_json and cpp_httplib")
+  message(STATUS "FORCE_RECOMPILE=ON — wiping FetchContent stamps for nlohmann_json, cpp_httplib, and cppmcp")
   file(REMOVE_RECURSE
     "${CMAKE_BINARY_DIR}/_deps/nlohmann_json-subbuild"
     "${CMAKE_BINARY_DIR}/_deps/nlohmann_json-src"
@@ -146,6 +146,7 @@ endif()
 # ---------------------------------------------------------------------------
 add_subdirectory(projects/cmd_sdk)
 add_subdirectory(projects/cmdsdk_bridge)
+add_subdirectory(projects/mcp_sdk)
 add_subdirectory(projects/plugins/math_cmd_provider)
 add_subdirectory(projects/plugins/greeting_cmd_provider)
 add_subdirectory(projects/fastmcp_server)

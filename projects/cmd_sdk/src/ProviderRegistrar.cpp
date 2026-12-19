@@ -1,9 +1,8 @@
 // -----------------------------------------------------------------------------
 // ProviderRegistrar.cpp
 //
-// This translation unit is compiled into EVERY plugin shared library.
-// It owns the single extern "C" RegisterCommands symbol, which the plugin
-// loader calls after dlopen/LoadLibrary.
+// This translation unit is compiled into EACH plugin shared library.
+// It owns that plugin's extern "C" RegisterCommands symbol.
 //
 // Plugin developers must NEVER define RegisterCommands themselves.
 // The guard #define in ProviderRegistrar.hpp will produce a compile error
